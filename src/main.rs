@@ -680,7 +680,7 @@ fn refresh_accounts(ui: &ChatWindow, ctx: &Ctx) {
                 id: a.id.clone().into(),
                 path: a.path.clone().into(),
                 name: a.name.clone().into(),
-                summary: format!("{} · {}", file_name, a.path),
+                summary: format!("{} · {}", file_name, a.path).into(),
                 missing,
             }
         })
