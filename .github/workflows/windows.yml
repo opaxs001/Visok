@@ -1,0 +1,80 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "arena/**", "feature/**"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache de Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pruebas esenciales
+        shell: pwsh
+        run: cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Compilar Visok (release)
+        id: build
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc 2>&1 |
+            Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { "failed=true" >> $env:GITHUB_OUTPUT }
+
+      - name: Publicar diagnósticos
+        if: steps.build.outputs.failed == 'true'
+        shell: pwsh
+        run: |
+          $lines = Get-Content build.log
+          $idx = @()
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^error(\[|:)') { $idx += $i }
+          }
+          foreach ($i in $idx | Select-Object -First 6) {
+            $block = ($lines[$i..([Math]::Min($i + 6, $lines.Count - 1))] -join ' / ')
+            if ($block.Length -gt 1200) { $block = $block.Substring(0,1200) }
+            Write-Host "::error file=src::$block"
+          }
+          exit 1
+
+      - name: Preparar carpeta de distribución
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/Visok.exe dist/
+          if (Test-Path README.md) { Copy-Item README.md dist/ }
+          Compress-Archive -Path dist/* -DestinationPath Visok.zip -Force
+
+      - name: Publicar artefactos
+        uses: actions/upload-artifact@v4
+        with:
+          name: Visok-windows
+          path: |
+            dist/Visok.exe
+            Visok.zip
+          if-no-files-found: error
+
+      - name: Publicar release con el ejecutable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "build-${{ github.run_number }}"
+          gh release create $tag Visok.zip dist/Visok.exe `
+            --title "Visok $tag" `
+            --notes "Compilación automática de Visok para Windows 64 bits (commit ${{ github.sha }})." `
+            --repo ${{ github.repository }}
