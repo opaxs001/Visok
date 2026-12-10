@@ -28,10 +28,13 @@ jobs:
           cargo test --release --target x86_64-pc-windows-msvc 2>&1 |
             Tee-Object -FilePath test.log
           if ($LASTEXITCODE -ne 0) {
-            Get-Content test.log |
-              Select-String -Pattern 'panicked|^error|assertion|FAILED|failures:' |
-              Select-Object -First 12 |
-              ForEach-Object { Write-Host "::error file=src::$($_.Line)" }
+            $lines = Get-Content test.log
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match 'panicked at') {
+                $block = ($lines[$i..([Math]::Min($i + 2, $lines.Count - 1))] -join ' / ')
+                Write-Host "::error file=src::$block"
+              }
+            }
             exit 1
           }
 

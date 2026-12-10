@@ -83,20 +83,28 @@ fn detecta_stickers_y_videos_compartidos() {
 
 #[test]
 fn registro_de_cuentas_es_separado_y_deduplica() {
+    let dir = std::env::temp_dir().join("visok_pruebas_cuentas");
+    std::fs::create_dir_all(&dir).expect("crear directorio temporal");
+    let a = dir.join("cuenta_a.json");
+    let b = dir.join("cuenta_b.json");
+    std::fs::write(&a, b"{}").expect("escribir a");
+    std::fs::write(&b, b"{}").expect("escribir b");
+
     let mut reg = accounts::Registry {
         accounts: Vec::new(),
         active_id: String::new(),
         dark: true,
     };
-    let (added, id) = accounts::register(&mut reg, Path::new("/tmp/a.json"), "uno", "Cuenta uno");
+    let (added, id) = accounts::register(&mut reg, &a, "uno", "Cuenta uno");
     assert!(added);
-    let (again, _) = accounts::register(&mut reg, Path::new("/tmp/a.json"), "uno", "Cuenta uno");
+    let (again, _) = accounts::register(&mut reg, &a, "uno", "Cuenta uno");
     assert!(!again, "la misma ruta no debe duplicarse");
-    accounts::register(&mut reg, Path::new("/tmp/b.json"), "dos", "Cuenta dos");
-    assert_eq!(reg.accounts.len(), 2);
+    accounts::register(&mut reg, &b, "dos", "Cuenta dos");
+    assert_eq!(reg.accounts.len(), 2, "cuentas distintas se conservan separadas");
     accounts::set_active(&mut reg, &id);
-    assert_eq!(reg.accounts.iter().filter(|a| a.id == reg.active_id).count(), 1);
+    assert_eq!(reg.active_id, id);
     accounts::remove(&mut reg, &id);
     assert_eq!(reg.accounts.len(), 1);
-    assert!(Path::new("/tmp/a.json").exists() || true);
+    assert!(a.exists(), "eliminar del administrador no borra el archivo original");
+    let _ = std::fs::remove_dir_all(&dir);
 }

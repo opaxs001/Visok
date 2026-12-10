@@ -437,8 +437,43 @@ impl Store {
                         ])?;
                     }
                 }
-            } else if !chats.is_null() {
-                return Err("Formato de conversaciones desconocido.".into());
+            } else if let Some(list) = chats.as_array() {
+                // Variante en array: cada elemento agrupa una conversación.
+                for row in list {
+                    let name = field(row, &["Conversation", "Conversation Title", "Chat", "Title", "Name"]);
+                    let name = name
+                        .trim()
+                        .strip_prefix("Chat History with ")
+                        .unwrap_or(name.trim())
+                        .trim();
+                    let messages = row
+                        .get("Messages")
+                        .or_else(|| row.get("ChatHistory"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_else(|| vec![row.clone()]);
+                    for m in &messages {
+                        let sender = field(m, &["From", "Sender"]);
+                        let date = field(m, &["Date", "Timestamp"]);
+                        let body = field(m, &["Content", "Message", "Text", "Link"]);
+                        let sticker_field = field(
+                            m,
+                            &[
+                                "Sticker",
+                                "StickerUrl",
+                                "StickerLink",
+                                "StickerURL",
+                                "StickerId",
+                                "StickerID",
+                            ],
+                        );
+                        let (kind, sticker) = classify_message(body, sticker_field, m);
+                        let searchable = fold(&format!("{body} {sender} {name}"));
+                        insert.execute(params![
+                            name, sender, date, body, searchable, sticker, kind
+                        ])?;
+                    }
+                }
             }
         }
         tx.commit()?;
