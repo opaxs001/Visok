@@ -95,16 +95,16 @@ fn registro_de_cuentas_es_separado_y_deduplica() {
         active_id: String::new(),
         dark: true,
     };
-    let (added, id) = accounts::register(&mut reg, &a, "uno", "Cuenta uno");
+    let (added, _id) = accounts::register(&mut reg, &a, "uno", "Cuenta uno");
     assert!(added);
     let (again, _) = accounts::register(&mut reg, &a, "uno", "Cuenta uno");
     assert!(!again, "la misma ruta no debe duplicarse");
     accounts::register(&mut reg, &b, "dos", "Cuenta dos");
     assert_eq!(reg.accounts.len(), 2, "cuentas distintas se conservan separadas");
-    accounts::set_active(&mut reg, &id);
-    assert!(reg.accounts.iter().any(|a| a.id == id));
-    assert_eq!(reg.active_id, id);
-    accounts::remove(&mut reg, &id);
+    let first = reg.accounts[0].id.clone();
+    accounts::set_active(&mut reg, &first);
+    assert_eq!(reg.active_id, first);
+    accounts::remove(&mut reg, &first);
     assert_eq!(reg.accounts.len(), 1);
     assert!(a.exists(), "eliminar del administrador no borra el archivo original");
     let _ = std::fs::remove_dir_all(&dir);

@@ -123,8 +123,14 @@ fn classify_message(body: &str, sticker_field: &str, row: &Value) -> (String, St
     if looks_like_image_url(trimmed) {
         return ("sticker".to_string(), trimmed.to_string());
     }
+    // Un video compartido puede venir acompañado de texto («mira https://…/video/1»).
     if looks_like_video_url(trimmed) {
         return ("video".to_string(), String::new());
+    }
+    if let Some(url) = first_url(trimmed) {
+        if looks_like_video_url(&url) {
+            return ("video".to_string(), String::new());
+        }
     }
     let msg_type = field(row, &["Type", "MessageType", "Kind", "ContentType"]).to_lowercase();
     if msg_type.contains("sticker") {
