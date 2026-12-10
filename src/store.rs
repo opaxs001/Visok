@@ -111,6 +111,15 @@ fn classify_message(body: &str, sticker_field: &str, row: &Value) -> (String, St
         return ("sticker".to_string(), sticker_field.to_string());
     }
     let trimmed = body.trim();
+    // Sticker solo cuando el propio mensaje lo declara («[Sticker] <url>»), no
+    // cuando la URL aparece dentro de una frase normal.
+    if is_sticker_marker(trimmed) {
+        if let Some(url) = first_url(trimmed) {
+            if looks_like_image_url(&url) {
+                return ("sticker".to_string(), url);
+            }
+        }
+    }
     if looks_like_image_url(trimmed) {
         return ("sticker".to_string(), trimmed.to_string());
     }
@@ -617,4 +626,24 @@ fn find_direct(data: &Value) -> Option<Value> {
         }
     }
     None
+}
+
+/// Devuelve la primera URL http(s) contenida en un texto.
+fn first_url(text: &str) -> Option<String> {
+    let start = text.find("http://").or_else(|| text.find("https://"))?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>' || c == ']' || c == ')')
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches([',', '.', ';']);
+    if url.len() > 8 {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_sticker_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.starts_with("[sticker") || lower.starts_with("sticker")
 }

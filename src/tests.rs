@@ -69,7 +69,7 @@ fn busca_mensajes_por_texto() {
     let found = store.search("gatos").unwrap_or_default();
     assert!(found.is_empty(), "«gatos» es una búsqueda, no un mensaje");
     let found = store.search("ana").expect("buscar");
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), 3, "texto, video compartido y sticker mencionan a Ana");
 }
 
 #[test]
@@ -102,6 +102,7 @@ fn registro_de_cuentas_es_separado_y_deduplica() {
     accounts::register(&mut reg, &b, "dos", "Cuenta dos");
     assert_eq!(reg.accounts.len(), 2, "cuentas distintas se conservan separadas");
     accounts::set_active(&mut reg, &id);
+    assert!(reg.accounts.iter().any(|a| a.id == id));
     assert_eq!(reg.active_id, id);
     accounts::remove(&mut reg, &id);
     assert_eq!(reg.accounts.len(), 1);
