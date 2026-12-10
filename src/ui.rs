@@ -3,7 +3,7 @@ slint::slint! {
 import { Button, LineEdit, ListView, ScrollView } from "std-widgets.slint";
 
 export struct Contact { name: string, total: int }
-export struct Message { key: int, chat: string, sender: string, stamp: string, body: string, mine: bool, link: string, image: string, sticker: bool, kind: string }
+export struct Message { key: int, chat: string, sender: string, stamp: string, body: string, mine: bool, link: string, image: image, has-image: bool, sticker: bool, kind: string }
 export struct Account { id: string, path: string, name: string, summary: string, missing: bool }
 export struct Watch { date: string, label: string, url: string, vid: string, count: int, first: string, last: string }
 export struct Stat { label: string, value: string }
@@ -492,7 +492,8 @@ export component ChatWindow inherits Window {
      }
     }
 
-   if root.page == "Mensajes" : VerticalLayout {
+   VerticalLayout {
+    visible: root.page == "Mensajes";
     horizontal-stretch: 1;
     padding: 22px;
     spacing: 9px;
@@ -543,8 +544,8 @@ export component ChatWindow inherits Window {
         width: parent.width - 22px;
         spacing: 4px;
         Text { text: (root.searching ? m.chat + "  ·  " : "") + m.sender + "  ·  " + m.stamp; color: root.c-muted; font-size: 12px; }
-        if m.sticker && m.image != "" : Image { source: m.image; width: min(220px, parent.width); preserve-aspect-ratio: true; }
-        if m.sticker && m.image == "" : Text { text: "Sticker no disponible"; color: root.c-muted; font-size: 12px; }
+        if m.sticker && m.has-image : Image { source: m.image; width: min(220px, parent.width); image-fit: contain; }
+        if m.sticker && !m.has-image : Text { text: "Sticker no disponible"; color: root.c-muted; font-size: 12px; }
         if m.kind == "video" : Button { text: "▶ Reproducir video"; clicked => { root.play-video(m.body); } }
         if m.kind != "video" && !m.sticker : Text { text: m.body; color: root.c-text; wrap: word-wrap; }
         if m.link != "" && !root.searching && m.kind != "video" : Button { text: "Abrir enlace ↗"; clicked => { root.open-link(m.link); } }
@@ -559,4 +560,3 @@ export component ChatWindow inherits Window {
 }
 }
 
-slint::include_modules!();

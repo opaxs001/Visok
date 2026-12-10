@@ -106,8 +106,20 @@ pub fn open(ui: &ChatWindow, state: &PlayerState, playlist: Vec<String>, index: 
     let result = ui.window().with_winit_window(|winit_window| {
         let handler_state = state_clone.clone();
         let handler_ui = ui_weak.clone();
+        let size = winit_window.inner_size();
+        // El reproductor ocupa el centro de la ventana para dejar visible la barra de Visok.
+        let width = (size.width as f64 * 0.74).max(320.0);
+        let height = (size.height as f64 * 0.86).max(280.0);
+        let bounds = wry::Rect {
+            position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(
+                (size.width as f64 - width) / 2.0,
+                (size.height as f64 - height) / 2.0 + 20.0,
+            )),
+            size: wry::dpi::LogicalSize::new(width, height).into(),
+        };
         wry::WebViewBuilder::new()
             .with_html(html)
+            .with_bounds(bounds)
             .with_ipc_handler(move |request| {
                 let msg = request.body().clone();
                 handle_ipc(&handler_state, &handler_ui, &msg);

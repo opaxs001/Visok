@@ -70,16 +70,22 @@ fn show_messages(ui: &ChatWindow, db: &Store, rows: Vec<Entry>, ctx: &Ctx) {
         .into_iter()
         .map(|m| {
             let link = extract_link(&m.body);
-            let image = if m.sticker.is_empty() {
-                String::new()
-            } else if let Some(cached) = stickers::cached(&m.sticker) {
-                cached
+            let cached = if m.sticker.is_empty() {
+                None
             } else {
-                pending.entry(m.sticker.clone()).or_default().push(m.id);
-                to_download.push(m.sticker.clone());
-                String::new()
+                let found = stickers::cached(&m.sticker);
+                if found.is_none() {
+                    pending.entry(m.sticker.clone()).or_default().push(m.id);
+                    to_download.push(m.sticker.clone());
+                }
+                found
             };
+            let image = cached
+                .as_deref()
+                .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
+                .unwrap_or_default();
             Message {
+                has_image: cached.is_some(),
                 key: m.id,
                 chat: m.chat.clone().into(),
                 mine: !db.owner.is_empty()
@@ -90,7 +96,7 @@ fn show_messages(ui: &ChatWindow, db: &Store, rows: Vec<Entry>, ctx: &Ctx) {
                 stamp: m.date.clone().into(),
                 link: link.into(),
                 body: m.body.clone().into(),
-                image: image.into(),
+                image,
                 sticker: !m.sticker.is_empty() || m.kind == "sticker" || m.kind == "image",
                 kind: m.kind.clone().into(),
             }
@@ -609,8 +615,11 @@ fn apply_sticker(
     for (idx, msg) in rows.iter().enumerate() {
         if keys.contains(&msg.key) {
             let mut updated = msg.clone();
-            updated.image = path.into();
-            model.set_row_data(idx, updated);
+            if let Ok(img) = slint::Image::load_from_path(std::path::Path::new(&path)) {
+                updated.image = img;
+                updated.has_image = true;
+                model.set_row_data(idx, updated);
+            }
         }
     }
 }
