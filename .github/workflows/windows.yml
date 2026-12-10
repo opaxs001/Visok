@@ -24,7 +24,7 @@ jobs:
 
       - name: Pruebas esenciales
         shell: pwsh
-        run: cargo test --no-run --target x86_64-pc-windows-msvc
+        run: cargo test --release --target x86_64-pc-windows-msvc
 
       - name: Compilar Visok (release)
         id: build

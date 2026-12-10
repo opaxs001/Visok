@@ -241,11 +241,9 @@ impl Store {
     }
 
     pub fn from_value(data: Value) -> Result<Self> {
-        let direct = data
-            .pointer("/Direct Message/Direct Messages")
-            .or_else(|| data.get("Direct Messages"))
-            .or_else(|| data.get("ChatHistory").map(|_| &data))
-            .ok_or("No se encontró el apartado de mensajes directos de TikTok.")?;
+        // La exportación puede no incluir mensajes directos; en ese caso se
+        // importa el resto del contenido (historial, me gusta, búsquedas…).
+        let direct = find_direct(&data);
         let mut store = Self::empty()?;
         store.owner = field(
             &data["Profile And Settings"]["Profile Info"]["ProfileMap"],
@@ -403,7 +401,10 @@ impl Store {
             let mut insert = tx.prepare(
                 "INSERT INTO messages(chat,sender,stamp,body,searchable,sticker,kind) VALUES(?,?,?,?,?,?,?)",
             )?;
-            let chats = direct.get("ChatHistory").unwrap_or(direct);
+            let chats = match direct.as_ref() {
+                Some(d) => d.get("ChatHistory").cloned().unwrap_or_else(|| (*d).clone()),
+                None => Value::Null,
+            };
             if let Some(map) = chats.as_object() {
                 for (key, list) in map {
                     let Some(rows) = list.as_array() else {
@@ -546,4 +547,39 @@ impl Store {
             .query_map([chat], |r| r.get(0))?
             .collect()
     }
+}
+
+/// Localiza el apartado de mensajes directos entre las variantes de exportación
+/// que TikTok ha usado con el tiempo.
+fn find_direct(data: &Value) -> Option<Value> {
+    const PATHS: [&str; 6] = [
+        "/Direct Message/Direct Messages",
+        "/Direct Messages",
+        "/Direct Message",
+        "/ChatHistory",
+        "/Direct Messages/Direct Messages",
+        "/Activity/Direct Messages",
+    ];
+    for path in PATHS {
+        if let Some(found) = data.pointer(path) {
+            if found.is_object() {
+                return Some(found.clone());
+            }
+        }
+    }
+    for (key, value) in data.as_object()?.iter() {
+        let lower = key.to_lowercase();
+        if !(lower.contains("direct") || lower.contains("chat")) {
+            continue;
+        }
+        if let Some(chats) = value.get("Direct Messages").or_else(|| value.get("ChatHistory")) {
+            if chats.is_object() {
+                return Some(chats.clone());
+            }
+        }
+        if value.is_object() && value.get("ChatHistory").is_some() {
+            return Some(value.clone());
+        }
+    }
+    None
 }

@@ -646,7 +646,10 @@ fn poll_background(ui: &ChatWindow, ctx: &Ctx) {
                             load_store(ui, ctx, store, Path::new(""));
                         }
                     }
-                    Err(e) => ui.set_notice(format!("Error de importación: {e}").into()),
+                    Err(e) => {
+                        ui.set_notice(format!("Error de importación: {e}").into());
+                        ui.set_page("Resumen".into());
+                    }
                 }
             }
         }
@@ -929,12 +932,33 @@ fn main() -> Result<()> {
     let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_browse(move || {
-        if let Some(path) = rfd::FileDialog::new()
+        let picked = rfd::FileDialog::new()
+            .set_title("Selecciona tu exportación de TikTok (JSON o ZIP)")
             .add_filter("Exportación de TikTok", &["json", "zip"])
-            .pick_file()
-        {
-            if let Some(ui) = w.upgrade() {
-                start_import(&ui, &c, path);
+            .add_filter("Todos los archivos", &["*"])
+            .pick_file();
+        let Some(ui) = w.upgrade() else { return };
+        match picked {
+            Some(path) => start_import(&ui, &c, path),
+            None => {
+                if ui.get_notice().is_empty() {
+                    ui.set_notice(
+                        "Si el selector no aparece, escribe la ruta completa del JSON o ZIP y pulsa «Abrir ruta»."
+                            .into(),
+                    );
+                }
+            }
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_open_path(move |path| {
+        if let Some(ui) = w.upgrade() {
+            let p = PathBuf::from(path.trim().trim_matches('"'));
+            if p.is_file() {
+                start_import(&ui, &c, p);
+            } else {
+                ui.set_notice("La ruta indicada no corresponde a un archivo existente.".into());
             }
         }
     });

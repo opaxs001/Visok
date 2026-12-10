@@ -151,6 +151,8 @@ export component ChatWindow inherits Window {
 
  callback navigate(string);
  callback browse();
+ callback open-path(string);
+ in-out property <string> manual-path;
  callback open-link(string);
  callback search(string);
  callback choose(string);
@@ -181,6 +183,26 @@ export component ChatWindow inherits Window {
     Button { text: root.importing ? "Importando…" : "Abrir JSON / ZIP…"; enabled: !root.importing; clicked => { root.browse(); } }
     Button { text: root.dark ? "☾ Oscuro" : "☀ Claro"; clicked => { root.toggle-theme(); } }
    }
+  }
+
+  Rectangle {
+   height: 42px;
+   background: root.c-panel;
+   HorizontalLayout {
+    padding-left: 14px;
+    padding-right: 14px;
+    spacing: 8px;
+    Text { text: "Importar"; color: root.c-muted; font-size: 12px; vertical-alignment: center; }
+    LineEdit { text <=> root.manual-path; placeholder-text: "Ruta del archivo JSON o ZIP (opcional)"; horizontal-stretch: 1; }
+    Button { text: "Abrir ruta"; clicked => { root.open-path(root.manual-path); } }
+    Button { text: "Explorar…"; clicked => { root.browse(); } }
+   }
+  }
+
+  if root.notice != "" : Rectangle {
+   height: 30px;
+   background: root.c-panel2;
+   Text { x: 14px; width: parent.width - 28px; text: root.notice; color: #ffca98; font-size: 12px; vertical-alignment: center; overflow: elide; }
   }
 
   if root.importing : Rectangle {
@@ -269,7 +291,7 @@ export component ChatWindow inherits Window {
       VerticalLayout { spacing: 5px; Text { text: "Reproducciones por mes"; color: root.c-text; font-weight: 600; } Text { text: root.activity; color: root.c-muted; } }
       VerticalLayout { spacing: 5px; Text { text: "Conversaciones recientes"; color: root.c-text; font-weight: 600; } Text { text: root.recent; color: root.c-muted; } }
      }
-     HorizontalLayout { spacing: 10px; Button { text: "Abrir conversaciones"; clicked => { root.navigate("Mensajes"); } } Button { text: "Ver historial"; clicked => { root.navigate("Historial"); } } Button { text: "Estadísticas"; clicked => { root.navigate("Estadísticas"); } } Rectangle { horizontal-stretch: 1; } }
+     HorizontalLayout { spacing: 10px; Button { text: "Importar exportación"; clicked => { root.browse(); } } Button { text: "Abrir conversaciones"; clicked => { root.navigate("Mensajes"); } } Button { text: "Ver historial"; clicked => { root.navigate("Historial"); } } Button { text: "Estadísticas"; clicked => { root.navigate("Estadísticas"); } } Rectangle { horizontal-stretch: 1; } }
     }}
 
     if root.page == "Historial" : VerticalLayout {
@@ -506,7 +528,6 @@ export component ChatWindow inherits Window {
      if !root.searching && root.active-chat != "" : Button { text: "Exportar JSON"; clicked => { root.export-chat("json"); } }
     }
     Text { text: root.info; color: root.c-muted; font-size: 13px; }
-    if root.notice != "" : Text { text: root.notice; color: #ffca98; wrap: word-wrap; }
     if root.show-chat-stats && !root.searching : ScrollView {
      Rectangle {
       background: root.c-panel2;

@@ -36,6 +36,23 @@ fn sample() -> serde_json::Value {
 }
 
 #[test]
+fn importa_exportacion_sin_mensajes_directos() {
+    let data = serde_json::json!({
+        "Profile And Settings": { "Profile Info": { "ProfileMap": { "userName": "solo_videos" } } },
+        "Your Activity": {
+            "Watch History": {
+                "VideoList": [
+                    { "Date": "2024-02-01 10:00:00", "Link": "https://www.tiktok.com/@x/video/555" }
+                ]
+            }
+        }
+    });
+    let store = Store::from_value(data).expect("importar sin mensajes");
+    assert_eq!(store.watches.len(), 1);
+    assert!(store.chats().unwrap_or_default().is_empty());
+}
+
+#[test]
 fn importa_json_y_cuenta_mensajes() {
     let store = Store::from_value(sample()).expect("importar");
     assert_eq!(store.owner, "cuenta_demo");

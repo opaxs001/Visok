@@ -33,13 +33,25 @@ fn do_import(path: &Path, sender: &Sender<ImportEvent>) -> Result<Store, String>
 }
 
 fn is_zip(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return true;
+    }
+    // Algunas descargas de TikTok llegan sin extensión: se detecta la firma ZIP.
+    let mut magic = [0u8; 4];
+    match File::open(path).and_then(|mut f| f.read_exact(&mut magic).map(|_| f)) {
+        Ok(_) => magic.starts_with(b"PK"),
+        Err(_) => false,
+    }
 }
 
 fn read_json_file(path: &Path) -> Result<Value, String> {
     let file = File::open(path).map_err(|e| format!("No se pudo abrir el archivo: {e}"))?;
     let reader = std::io::BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|e| format!("El archivo no es un JSON válido: {e}"))
+    serde_json::from_reader(reader)
+        .map_err(|e| format!("El archivo no es un JSON válido ({e}). Comprueba que sea la exportación de TikTok sin modificar."))
 }
 
 fn is_safe_zip_path(name: &str) -> bool {
