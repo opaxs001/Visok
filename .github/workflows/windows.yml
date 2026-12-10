@@ -24,7 +24,16 @@ jobs:
 
       - name: Pruebas esenciales
         shell: pwsh
-        run: cargo test --release --target x86_64-pc-windows-msvc
+        run: |
+          cargo test --release --target x86_64-pc-windows-msvc 2>&1 |
+            Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content test.log |
+              Select-String -Pattern 'panicked|^error|assertion|FAILED|failures:' |
+              Select-Object -First 12 |
+              ForEach-Object { Write-Host "::error file=src::$($_.Line)" }
+            exit 1
+          }
 
       - name: Compilar Visok (release)
         id: build
