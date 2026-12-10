@@ -7,6 +7,8 @@ mod player;
 mod stats;
 mod stickers;
 mod store;
+#[cfg(test)]
+mod tests;
 mod ui;
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
