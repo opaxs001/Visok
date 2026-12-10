@@ -946,7 +946,7 @@ fn main() -> Result<()> {
     ui.on_choose(move |name| {
         if let Some(ui) = w.upgrade() {
             let db = c.state.borrow();
-            report(&ui, conversation(&ui, &db, &name, None, &c));
+            report(&ui, conversation(&ui, &db, name.as_str(), None, &c));
         }
     });
     let c = ctx.clone();
@@ -954,7 +954,7 @@ fn main() -> Result<()> {
     ui.on_search(move |q| {
         if let Some(ui) = w.upgrade() {
             let db = c.state.borrow();
-            report(&ui, search(&ui, &db, &q, &c));
+            report(&ui, search(&ui, &db, q.as_str(), &c));
         }
     });
     let c = ctx.clone();
@@ -962,7 +962,7 @@ fn main() -> Result<()> {
     ui.on_jump(move |name, id| {
         if let Some(ui) = w.upgrade() {
             let db = c.state.borrow();
-            report(&ui, conversation(&ui, &db, &name, Some(id), &c));
+            report(&ui, conversation(&ui, &db, name.as_str(), Some(id), &c));
         }
     });
     let w = ui.as_weak();

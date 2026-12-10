@@ -544,7 +544,7 @@ export component ChatWindow inherits Window {
         width: parent.width - 22px;
         spacing: 4px;
         Text { text: (root.searching ? m.chat + "  ·  " : "") + m.sender + "  ·  " + m.stamp; color: root.c-muted; font-size: 12px; }
-        if m.sticker && m.has-image : Image { source: m.image; width: min(220px, parent.width); image-fit: contain; }
+        if m.sticker && m.has-image : Image { source: m.image; width: 200px; height: 200px; image-fit: contain; }
         if m.sticker && !m.has-image : Text { text: "Sticker no disponible"; color: root.c-muted; font-size: 12px; }
         if m.kind == "video" : Button { text: "▶ Reproducir video"; clicked => { root.play-video(m.body); } }
         if m.kind != "video" && !m.sticker : Text { text: m.body; color: root.c-text; wrap: word-wrap; }
