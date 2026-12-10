@@ -1,3 +1,14 @@
+# Artefactos de compilación
 /target/
-/.native-tools/
+*.exe
+*.pdb
+*.zip
+
+# Datos personales y exportaciones (nunca deben publicarse)
+user_data*.json
 /user_data_tiktok.json
+*.log
+
+# Sistemas
+.DS_Store
+Thumbs.db

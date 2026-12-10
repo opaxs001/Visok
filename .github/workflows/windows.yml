@@ -1,0 +1,40 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "arena/**", "feature/**"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache de Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilar Visok (release)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Preparar carpeta de distribución
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/Visok.exe dist/
+          if (Test-Path README.md) { Copy-Item README.md dist/ }
+          Compress-Archive -Path dist/* -DestinationPath Visok.zip -Force
+
+      - name: Publicar artefactos
+        uses: actions/upload-artifact@v4
+        with:
+          name: Visok-windows
+          path: |
+            dist/Visok.exe
+            Visok.zip
+          if-no-files-found: error
