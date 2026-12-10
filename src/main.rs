@@ -299,10 +299,10 @@ fn show_records(ui: &ChatWindow, db: &Store, ctx: &Ctx) {
         result
             .into_iter()
             .map(|(date, label, url)| Watch {
+                vid: store::video_id(&url).into(),
                 date: date.into(),
                 label: label.into(),
                 url: url.into(),
-                vid: store::video_id(&url).into(),
                 count: 1,
                 first: String::new().into(),
                 last: String::new().into(),

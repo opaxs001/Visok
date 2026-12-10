@@ -142,12 +142,13 @@ pub fn open(ui: &ChatWindow, state: &PlayerState, playlist: Vec<String>, index: 
 }
 
 fn handle_ipc(state: &PlayerState, ui_weak: &slint::Weak<ChatWindow>, msg: &str) {
+    let _ = ui_weak;
     if msg == "close" {
         state.borrow_mut().webview = None;
     } else if let Some(rest) = msg.strip_prefix("open ") {
         let url = rest.trim();
         if !url.is_empty() {
-            let _ = open::that(url);
+            let _ = open::that(url.to_string());
         }
     }
 }
