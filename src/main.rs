@@ -1,18 +1,26 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod accounts;
+mod exporter;
+mod import;
 mod measure;
+mod player;
+mod stats;
+mod stickers;
 mod store;
 mod ui;
 
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
+    collections::{HashMap, HashSet},
     env,
     error::Error,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::mpsc,
 };
 use store::{Entry, Store};
-use ui::{Account, ChatWindow, Contact, Message, Watch};
+use ui::{Account, Bar, ChatWindow, Contact, Message, Stat, TreeNode, Watch};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type State = Rc<RefCell<Store>>;
@@ -21,34 +29,91 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(rows)).into()
 }
 
-fn show_messages(ui: &ChatWindow, db: &Store, rows: Vec<Entry>) {
-    let messages = rows
+fn extract_link(body: &str) -> String {
+    body.split_whitespace()
+        .find(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or("")
+        .trim_end_matches([')', ']', '.', ','])
+        .to_string()
+}
+
+struct Background {
+    import_rx: Option<mpsc::Receiver<import::ImportEvent>>,
+    import_path: Option<PathBuf>,
+    sticker_rx: Option<mpsc::Receiver<stickers::StickerReady>>,
+}
+type BackgroundState = Rc<RefCell<Background>>;
+
+struct TreeState {
+    root: serde_json::Value,
+    expanded: HashSet<String>,
+    selected: String,
+}
+type TreeStateRef = Rc<RefCell<TreeState>>;
+
+#[derive(Clone)]
+struct Ctx {
+    state: State,
+    registry: Rc<RefCell<accounts::Registry>>,
+    player: player::PlayerState,
+    messages_model: Rc<RefCell<Option<Rc<VecModel<Message>>>>>,
+    pending_stickers: Rc<RefCell<HashMap<String, Vec<i32>>>>,
+    playlist: Rc<RefCell<Vec<String>>>,
+    tree: TreeStateRef,
+    bg: BackgroundState,
+}
+
+fn show_messages(ui: &ChatWindow, db: &Store, rows: Vec<Entry>, ctx: &Ctx) {
+    let mut to_download: Vec<String> = Vec::new();
+    let mut pending = ctx.pending_stickers.borrow_mut();
+    let messages: Vec<Message> = rows
         .into_iter()
         .map(|m| {
-            let link = m
-                .body
-                .split_whitespace()
-                .find(|s| s.starts_with("https://") || s.starts_with("http://"))
-                .unwrap_or("")
-                .trim_end_matches([')', ']', '.', ',']);
+            let link = extract_link(&m.body);
+            let image = if m.sticker.is_empty() {
+                String::new()
+            } else if let Some(cached) = stickers::cached(&m.sticker) {
+                cached
+            } else {
+                pending.entry(m.sticker.clone()).or_default().push(m.id);
+                to_download.push(m.sticker.clone());
+                String::new()
+            };
             Message {
                 key: m.id,
-                chat: m.chat.into(),
+                chat: m.chat.clone().into(),
                 mine: !db.owner.is_empty()
                     && m.sender
                         .trim_start_matches('@')
                         .eq_ignore_ascii_case(&db.owner),
-                sender: m.sender.into(),
-                stamp: m.date.into(),
+                sender: m.sender.clone().into(),
+                stamp: m.date.clone().into(),
                 link: link.into(),
-                body: m.body.into(),
+                body: m.body.clone().into(),
+                image: image.into(),
+                sticker: !m.sticker.is_empty() || m.kind == "sticker" || m.kind == "image",
+                kind: m.kind.clone().into(),
             }
         })
         .collect();
-    ui.set_messages(model(messages));
+    drop(pending);
+    let model_rc = Rc::new(VecModel::from(messages));
+    *ctx.messages_model.borrow_mut() = Some(model_rc.clone());
+    ui.set_messages(model_rc.into());
+    if !to_download.is_empty() {
+        let (tx, rx) = mpsc::channel();
+        stickers::spawn_downloads(to_download, tx);
+        ctx.bg.borrow_mut().sticker_rx = Some(rx);
+    }
 }
 
-fn conversation(ui: &ChatWindow, db: &Store, name: &str, target: Option<i32>) -> Result<()> {
+fn conversation(
+    ui: &ChatWindow,
+    db: &Store,
+    name: &str,
+    target: Option<i32>,
+    ctx: &Ctx,
+) -> Result<()> {
     let rows = db.conversation(name)?;
     let index = match target {
         Some(id) => rows
@@ -63,14 +128,18 @@ fn conversation(ui: &ChatWindow, db: &Store, name: &str, target: Option<i32>) ->
     ui.set_active_chat(name.into());
     ui.set_info(format!("{} mensajes", rows.len()).into());
     ui.set_selected(target.unwrap_or(-1));
-    show_messages(ui, db, rows);
+    show_messages(ui, db, rows, ctx);
     ui.invoke_reveal(index as i32);
     Ok(())
 }
 
-fn search(ui: &ChatWindow, db: &Store, q: &str) -> Result<()> {
+fn search(ui: &ChatWindow, db: &Store, q: &str, ctx: &Ctx) -> Result<()> {
     if q.trim().is_empty() {
-        return conversation(ui, db, &ui.get_active_chat(), None);
+        let chat = ui.get_active_chat();
+        if chat.is_empty() {
+            return Ok(());
+        }
+        return conversation(ui, db, &chat, None, ctx);
     }
     ui.set_page("Mensajes".into());
     let rows = db.search(q)?;
@@ -82,12 +151,12 @@ fn search(ui: &ChatWindow, db: &Store, q: &str) -> Result<()> {
     ui.set_info(label.into());
     ui.set_searching(true);
     ui.set_selected(-1);
-    show_messages(ui, db, rows);
+    show_messages(ui, db, rows, ctx);
     ui.invoke_reveal(0);
     Ok(())
 }
 
-fn show_watches(ui: &ChatWindow, db: &Store) {
+fn show_watches(ui: &ChatWindow, db: &Store, ctx: &Ctx) {
     use std::collections::HashMap;
     let query = ui.get_watch_query().to_lowercase();
     let from = ui.get_from_date();
@@ -96,7 +165,9 @@ fn show_watches(ui: &ChatWindow, db: &Store) {
         .watches
         .iter()
         .filter(|(date, url)| {
-            url.to_lowercase().contains(&query)
+            (query.is_empty()
+                || url.to_lowercase().contains(&query)
+                || store::video_id(url).contains(&query))
                 && (from.is_empty() || date.as_str() >= from.as_str())
                 && (to.is_empty() || date.get(..10).unwrap_or(date.as_str()) <= to.as_str())
         })
@@ -105,22 +176,34 @@ fn show_watches(ui: &ChatWindow, db: &Store) {
     for (_, url) in &filtered {
         *counts.entry(url.as_str()).or_insert(0usize) += 1;
     }
+    let mut first_last: HashMap<&str, (String, String)> = HashMap::new();
+    for (date, url) in &filtered {
+        let entry = first_last.entry(url.as_str()).or_insert_with(|| {
+            (date.clone(), date.clone())
+        });
+        if date < &entry.0 {
+            entry.0 = date.clone();
+        }
+        if date > &entry.1 {
+            entry.1 = date.clone();
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<_> = filtered
         .into_iter()
         .filter(|(_, url)| !ui.get_unique() || seen.insert(url.clone()))
         .map(|(date, url)| {
-            let id = url
-                .split('/')
-                .filter(|x| !x.is_empty())
-                .last()
-                .unwrap_or("");
+            let id = store::video_id(url);
             let count = counts.get(url.as_str()).copied().unwrap_or(1);
+            let (first, last) = first_last
+                .get(url.as_str())
+                .cloned()
+                .unwrap_or((date.clone(), date.clone()));
             Watch {
                 date: date.clone().into(),
                 label: format!(
                     "▷  Video {}{}",
-                    id,
+                    if id.is_empty() { url.as_str() } else { id.as_str() },
                     if count > 1 {
                         format!("  ·  {count} reproducciones")
                     } else {
@@ -129,20 +212,36 @@ fn show_watches(ui: &ChatWindow, db: &Store) {
                 )
                 .into(),
                 url: url.clone().into(),
+                vid: id.into(),
+                count: count as i32,
+                first: first.into(),
+                last: last.into(),
             }
         })
         .collect();
     if ui.get_ascending() {
         rows.reverse();
     }
+    *ctx.playlist.borrow_mut() = rows.iter().map(|r| r.url.to_string()).collect();
     ui.set_watches(model(rows));
 }
 
-fn show_records(ui: &ChatWindow, db: &Store) {
+fn show_records(ui: &ChatWindow, db: &Store, ctx: &Ctx) {
     let page = ui.get_page();
-    let mut rows = db.sections.get(page.as_str()).cloned().unwrap_or_default();
-    if page == "Línea de tiempo" {
-        rows = db
+    let mut rows = if page.as_str() == "Videos compartidos" {
+        db.shared_videos()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                (
+                    m.date,
+                    format!("{} · {}", m.chat, m.sender),
+                    m.body,
+                )
+            })
+            .collect::<Vec<_>>()
+    } else if page.as_str() == "Línea de tiempo" {
+        let mut all: Vec<(String, String, String)> = db
             .sections
             .iter()
             .filter(|(name, _)| *name != "Perfil y privacidad")
@@ -152,7 +251,7 @@ fn show_records(ui: &ChatWindow, db: &Store) {
                 })
             })
             .collect();
-        rows.extend(
+        all.extend(
             db.watches
                 .iter()
                 .map(|(date, url)| (date.clone(), "Reproducción".into(), url.clone())),
@@ -160,7 +259,7 @@ fn show_records(ui: &ChatWindow, db: &Store) {
         if let Ok(chats) = db.chats() {
             for (name, _) in chats {
                 if let Ok(messages) = db.conversation(&name) {
-                    rows.extend(messages.into_iter().map(|m| {
+                    all.extend(messages.into_iter().map(|m| {
                         (
                             m.date,
                             format!("Mensaje · {} · {}", m.sender, m.body),
@@ -170,52 +269,11 @@ fn show_records(ui: &ChatWindow, db: &Store) {
                 }
             }
         }
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-    } else if page == "Estadísticas" {
-        rows = db
-            .sections
-            .iter()
-            .map(|(name, rows)| {
-                (
-                    String::new(),
-                    format!("{name} · {} registros", rows.len()),
-                    String::new(),
-                )
-            })
-            .collect();
-        rows.push((
-            String::new(),
-            format!("Reproducciones · {}", db.counts[0]),
-            String::new(),
-        ));
-        rows.push((
-            String::new(),
-            format!("Videos únicos · {}", db.counts[1]),
-            String::new(),
-        ));
-    } else if page == "Explorador JSON" {
-        fn walk(v: &serde_json::Value, path: &str, out: &mut Vec<(String, String, String)>) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    for (k, value) in map {
-                        walk(value, &format!("{path} / {k}"), out)
-                    }
-                }
-                serde_json::Value::Array(values) => {
-                    out.push((
-                        String::new(),
-                        format!("{path} · {} elementos", values.len()),
-                        String::new(),
-                    ));
-                    for (i, value) in values.iter().enumerate() {
-                        walk(value, &format!("{path} / {i}"), out)
-                    }
-                }
-                _ => out.push((String::new(), format!("{path} · {v}"), String::new())),
-            }
-        }
-        walk(&db.original, "Raíz", &mut rows);
-    }
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        all
+    } else {
+        db.sections.get(page.as_str()).cloned().unwrap_or_default()
+    };
     let q = ui.get_records_query().to_lowercase();
     let kind = ui.get_records_kind().to_lowercase();
     let from = ui.get_records_from();
@@ -232,6 +290,11 @@ fn show_records(ui: &ChatWindow, db: &Store) {
     if ui.get_records_ascending() {
         result.reverse()
     }
+    *ctx.playlist.borrow_mut() = result
+        .iter()
+        .filter(|(_, _, url)| !url.is_empty())
+        .map(|(_, _, url)| url.clone())
+        .collect();
     ui.set_records(model(
         result
             .into_iter()
@@ -239,23 +302,212 @@ fn show_records(ui: &ChatWindow, db: &Store) {
                 date: date.into(),
                 label: label.into(),
                 url: url.into(),
+                vid: store::video_id(&url).into(),
+                count: 1,
+                first: String::new().into(),
+                last: String::new().into(),
             })
             .collect(),
     ));
 }
-fn load(ui: &ChatWindow, state: &State, path: &Path) -> Result<()> {
-    let db = Store::load(path)?;
-    let chats = db.chats()?;
+
+fn bars_from(pairs: &[(String, usize)]) -> Vec<Bar> {
+    let max = pairs.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1) as f32;
+    pairs
+        .iter()
+        .map(|(label, count)| Bar {
+            label: label.clone().into(),
+            value: count.to_string().into(),
+            frac: *count as f32 / max,
+        })
+        .collect()
+}
+
+fn show_stats(ui: &ChatWindow, db: &Store) {
+    let s = stats::compute(db);
+    let summary = vec![
+        Stat { label: "Reproducciones totales".into(), value: s.total_plays.to_string().into() },
+        Stat { label: "Videos únicos".into(), value: s.unique_videos.to_string().into() },
+        Stat { label: "Mensajes totales".into(), value: s.total_messages.to_string().into() },
+        Stat { label: "Conversaciones".into(), value: s.conversations.to_string().into() },
+        Stat { label: "Mensajes enviados".into(), value: s.sent.to_string().into() },
+        Stat { label: "Mensajes recibidos".into(), value: s.received.to_string().into() },
+        Stat { label: "Actividad externa".into(), value: s.external_count.to_string().into() },
+        Stat {
+            label: "Primer registro".into(),
+            value: if s.first_record.is_empty() { "—".into() } else { s.first_record.clone().into() },
+        },
+        Stat {
+            label: "Último registro".into(),
+            value: if s.last_record.is_empty() { "—".into() } else { s.last_record.clone().into() },
+        },
+    ];
+    ui.set_stats_summary(model(summary));
+    ui.set_stats_month(model(bars_from(&s.by_month)));
+    let hours: Vec<(String, usize)> = s
+        .by_hour
+        .iter()
+        .enumerate()
+        .map(|(h, c)| (format!("{h:02}:00"), *c))
+        .collect();
+    ui.set_stats_hour(model(bars_from(&hours)));
+    let days = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+    let weekdays: Vec<(String, usize)> = s
+        .by_weekday
+        .iter()
+        .enumerate()
+        .map(|(d, c)| (days[d].to_string(), *c))
+        .collect();
+    ui.set_stats_weekday(model(bars_from(&weekdays)));
+    ui.set_stats_videos(model(
+        s.top_videos
+            .iter()
+            .map(|(id, c)| Stat { label: format!("Video {id}").into(), value: c.to_string().into() })
+            .collect(),
+    ));
+    ui.set_stats_chats(model(
+        s.top_chats
+            .iter()
+            .map(|(name, c)| Stat { label: name.clone().into(), value: c.to_string().into() })
+            .collect(),
+    ));
+    ui.set_stats_searches(model(
+        s.top_searches
+            .iter()
+            .map(|(term, c)| Stat { label: term.clone().into(), value: c.to_string().into() })
+            .collect(),
+    ));
+    ui.set_stats_kinds(model(
+        s.by_kind
+            .iter()
+            .map(|(kind, c)| Stat { label: kind.clone().into(), value: c.to_string().into() })
+            .collect(),
+    ));
+}
+
+fn escape_pointer(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+
+fn build_tree(state: &TreeState) -> Vec<TreeNode> {
+    let mut out = Vec::new();
+    fn walk(
+        value: &serde_json::Value,
+        path: &str,
+        label: &str,
+        depth: i32,
+        expanded: &HashSet<String>,
+        out: &mut Vec<TreeNode>,
+    ) {
+        let (kind, value_str, is_container) = match value {
+            serde_json::Value::Object(map) => ("object", format!("{} claves", map.len()), true),
+            serde_json::Value::Array(arr) => ("array", format!("{} elementos", arr.len()), true),
+            serde_json::Value::String(s) => ("string", s.clone(), false),
+            serde_json::Value::Number(n) => ("number", n.to_string(), false),
+            serde_json::Value::Bool(b) => ("bool", b.to_string(), false),
+            serde_json::Value::Null => ("null", "null".to_string(), false),
+        };
+        let is_expanded = expanded.contains(path);
+        out.push(TreeNode {
+            path: path.to_string().into(),
+            label: label.to_string().into(),
+            kind: kind.into(),
+            depth,
+            expanded: is_expanded,
+            value: value_str.into(),
+        });
+        if is_container && is_expanded {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        walk(
+                            v,
+                            &format!("{path}/{}", escape_pointer(k)),
+                            k,
+                            depth + 1,
+                            expanded,
+                            out,
+                        );
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for (i, v) in arr.iter().enumerate() {
+                        walk(v, &format!("{path}/{i}"), &format!("[{i}]"), depth + 1, expanded, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(&state.root, "", "Raíz", 0, &state.expanded, &mut out);
+    out
+}
+
+fn show_tree(ui: &ChatWindow, tree: &TreeStateRef) {
+    let state = tree.borrow();
+    ui.set_tree(model(build_tree(&state)));
+    let detail = if state.selected.is_empty() {
+        "Selecciona un elemento para ver su detalle.".to_string()
+    } else {
+        match state.root.pointer(&state.selected) {
+            Some(v) => serde_json::to_string_pretty(v).unwrap_or_else(|_| format!("{v}")),
+            None => "Elemento no encontrado.".to_string(),
+        }
+    };
+    ui.set_tree_detail(detail.into());
+}
+
+fn show_chat_stats(ui: &ChatWindow, db: &Store, chat: &str) {
+    let cs = stats::chat_stats(db, chat);
+    let mut summary = vec![
+        Stat { label: "Mensajes".into(), value: cs.total.to_string().into() },
+        Stat { label: "Primera interacción".into(), value: if cs.first.is_empty() { "—".into() } else { cs.first.clone().into() } },
+        Stat { label: "Última interacción".into(), value: if cs.last.is_empty() { "—".into() } else { cs.last.clone().into() } },
+        Stat { label: "Stickers".into(), value: cs.stickers.to_string().into() },
+        Stat { label: "Videos compartidos".into(), value: cs.videos.to_string().into() },
+        Stat { label: "Enlaces".into(), value: cs.links.to_string().into() },
+    ];
+    for (name, count, pct) in &cs.participants {
+        summary.push(Stat {
+            label: format!("{name} ({pct:.1}%)").into(),
+            value: count.to_string().into(),
+        });
+    }
+    for (emoji, count) in &cs.top_emojis {
+        summary.push(Stat { label: format!("Emoji {emoji}").into(), value: count.to_string().into() });
+    }
+    for (word, count) in &cs.top_words {
+        summary.push(Stat { label: format!("“{word}”").into(), value: count.to_string().into() });
+    }
+    ui.set_chat_stats(model(summary));
+    let hours: Vec<(String, usize)> = cs
+        .by_hour
+        .iter()
+        .enumerate()
+        .map(|(h, c)| (format!("{h:02}:00"), *c))
+        .collect();
+    ui.set_chat_hours(model(bars_from(&hours)));
+}
+
+fn load_store(ui: &ChatWindow, ctx: &Ctx, store: Store, path: &Path) {
+    ui.set_account_path(path.to_string_lossy().to_string().into());
+    let chats = store.chats().unwrap_or_default();
     let total: i32 = chats.iter().map(|c| c.1).sum();
-    ui.set_account(format!("@{}", db.owner).into());
-    ui.set_summary(format!("{} reproducciones  ·  {} videos únicos\n{} mensajes  ·  {} conversaciones\n{} Me gusta  ·  {} favoritos  ·  {} búsquedas",db.counts[0],db.counts[1],total,chats.len(),db.counts[2],db.counts[3],db.counts[4]).into());
-    show_watches(ui, &db);
+    ui.set_account(format!("@{}", store.owner).into());
+    ui.set_summary(
+        format!(
+            "{} reproducciones  ·  {} videos únicos\n{} mensajes  ·  {} conversaciones\n{} Me gusta  ·  {} favoritos  ·  {} búsquedas",
+            store.counts[0], store.counts[1], total, chats.len(), store.counts[2], store.counts[3], store.counts[4]
+        )
+        .into(),
+    );
     let mut months = std::collections::BTreeMap::new();
-    for (date, _) in &db.watches {
+    for (date, _) in &store.watches {
         if let Some(month) = date.get(..7) {
             *months.entry(month.to_string()).or_insert(0usize) += 1;
         }
     }
+    let max_month = months.values().copied().max().unwrap_or(1);
     let activity = months
         .iter()
         .rev()
@@ -265,7 +517,7 @@ fn load(ui: &ChatWindow, state: &State, path: &Path) -> Result<()> {
             format!(
                 "{}   {}  {}",
                 month,
-                "▮".repeat((count * 18 / months.values().copied().max().unwrap_or(1)).max(1)),
+                "▮".repeat((count * 18 / max_month).max(1)),
                 count
             )
         })
@@ -279,100 +531,177 @@ fn load(ui: &ChatWindow, state: &State, path: &Path) -> Result<()> {
         .join("\n");
     ui.set_activity(activity.into());
     ui.set_recent(recent.into());
-    let first = chats.first().map(|c| c.0.clone()).unwrap_or_default();
     ui.set_contacts(model(
         chats
-            .into_iter()
+            .iter()
             .map(|(name, total)| Contact {
-                name: name.into(),
-                total,
+                name: name.clone().into(),
+                total: *total,
             })
             .collect(),
     ));
     ui.set_notice("".into());
-    conversation(ui, &db, &first, None)?;
-    if first.is_empty() {
-        ui.set_info("Este JSON no contiene conversaciones.".into())
+    show_stats(ui, &store);
+    {
+        let mut tree = ctx.tree.borrow_mut();
+        tree.root = store.original.clone();
+        tree.expanded.clear();
+        tree.selected.clear();
+    }
+    show_tree(ui, &ctx.tree);
+    show_watches(ui, &store, ctx);
+    let first = chats.first().map(|c| c.0.clone()).unwrap_or_default();
+    *ctx.state.borrow_mut() = store;
+    if !first.is_empty() {
+        let db = ctx.state.borrow();
+        let _ = conversation(ui, &db, &first, None, ctx);
     }
     ui.set_page("Resumen".into());
-    ui.set_account_path(path.to_string_lossy().to_string().into());
-    *state.borrow_mut() = db;
-    Ok(())
 }
 
-fn registry_path() -> Result<PathBuf> {
-    Ok(env::current_exe()?
-        .parent()
-        .ok_or("No se encontró la carpeta de la aplicación")?
-        .join("visor-cuentas.json"))
+fn finish_import(ui: &ChatWindow, ctx: &Ctx, store: Store, path: &Path) {
+    let owner = store.owner.clone();
+    let display = if owner.is_empty() {
+        "Cuenta".to_string()
+    } else {
+        format!("@{owner}")
+    };
+    let msg = {
+        let mut reg = ctx.registry.borrow_mut();
+        let (_, msg) = accounts::register(&mut reg, path, &owner, &display);
+        let _ = accounts::save_registry(&reg);
+        msg
+    };
+    load_store(ui, ctx, store, path);
+    refresh_accounts(ui, ctx);
+    ui.set_notice(msg.into());
 }
-fn save_registry(
-    accounts: &[(PathBuf, String, String)],
-    active: &str,
-    enabled: bool,
-) -> Result<()> {
-    let path = registry_path()?;
-    if enabled {
-        let paths: Vec<_> = accounts
-            .iter()
-            .map(|(p, _, _)| p.to_string_lossy().to_string())
-            .collect();
-        let data = serde_json::json!({"version":1,"paths":paths,"active":active});
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, serde_json::to_vec(&data)?)?;
-        std::fs::rename(temp, path)?;
-    } else if path.exists() {
-        std::fs::remove_file(path)?
+
+fn start_import(ui: &ChatWindow, ctx: &Ctx, path: PathBuf) {
+    let (tx, rx) = mpsc::channel();
+    import::spawn_import(path.clone(), tx);
+    {
+        let mut bg = ctx.bg.borrow_mut();
+        bg.import_rx = Some(rx);
+        bg.import_path = Some(path);
     }
-    Ok(())
+    ui.set_importing(true);
+    ui.set_progress("Iniciando importación…".into());
 }
-fn persist_accounts(ui: &ChatWindow, accounts: &[(PathBuf, String, String)]) {
-    if ui.get_persist_accounts() {
-        report(
-            ui,
-            save_registry(accounts, ui.get_account_path().as_str(), true),
-        )
-    }
-}
-fn refresh_accounts(ui: &ChatWindow, accounts: &[(PathBuf, String, String)]) {
-    ui.set_accounts(model(
-        accounts
-            .iter()
-            .map(|(path, name, summary)| Account {
-                path: path.to_string_lossy().to_string().into(),
-                name: name.clone().into(),
-                summary: summary.clone().into(),
-            })
-            .collect(),
-    ));
-}
-fn register_account(
-    ui: &ChatWindow,
-    db: &Store,
-    accounts: &Rc<RefCell<Vec<(PathBuf, String, String)>>>,
-    path: &Path,
+
+fn apply_sticker(
+    ctx: &Ctx,
+    url: &str,
+    path: &str,
 ) {
-    let chats = db.chats().unwrap_or_default();
-    let messages: i32 = chats.iter().map(|(_, n)| n).sum();
-    let mut list = accounts.borrow_mut();
-    if !list.iter().any(|(p, _, _)| p == path) {
-        list.push((
-            path.to_path_buf(),
-            if db.owner.is_empty() {
-                "Cuenta".into()
-            } else {
-                format!("@{}", db.owner)
-            },
-            format!(
-                "{} · {} reproducciones · {} mensajes",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                db.counts[0],
-                messages
-            ),
-        ));
+    let keys = ctx
+        .pending_stickers
+        .borrow_mut()
+        .remove(url)
+        .unwrap_or_default();
+    if keys.is_empty() {
+        return;
     }
-    refresh_accounts(ui, &list);
+    let Some(model) = ctx.messages_model.borrow().clone() else {
+        return;
+    };
+    let rows: Vec<Message> = model.iter().collect();
+    for (idx, msg) in rows.iter().enumerate() {
+        if keys.contains(&msg.key) {
+            let mut updated = msg.clone();
+            updated.image = path.into();
+            model.set_row_data(idx, updated);
+        }
+    }
 }
+
+fn poll_background(ui: &ChatWindow, ctx: &Ctx) {
+    let import_events: Vec<import::ImportEvent> = {
+        let bg = ctx.bg.borrow();
+        let mut events = Vec::new();
+        if let Some(rx) = bg.import_rx.as_ref() {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        events
+    };
+    for ev in import_events {
+        match ev {
+            import::ImportEvent::Progress(msg) => ui.set_progress(msg.into()),
+            import::ImportEvent::Done(result) => {
+                let path = ctx.bg.borrow_mut().import_path.take();
+                ctx.bg.borrow_mut().import_rx = None;
+                ui.set_importing(false);
+                match result {
+                    Ok(store) => {
+                        if let Some(p) = path {
+                            finish_import(ui, ctx, store, &p);
+                        } else {
+                            load_store(ui, ctx, store, Path::new(""));
+                        }
+                    }
+                    Err(e) => ui.set_notice(format!("Error de importación: {e}").into()),
+                }
+            }
+        }
+    }
+    let sticker_events: Vec<stickers::StickerReady> = {
+        let bg = ctx.bg.borrow();
+        let mut events = Vec::new();
+        if let Some(rx) = bg.sticker_rx.as_ref() {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        events
+    };
+    for ev in sticker_events {
+        apply_sticker(ctx, &ev.url, &ev.path);
+    }
+}
+
+fn refresh_accounts(ui: &ChatWindow, ctx: &Ctx) {
+    let reg = ctx.registry.borrow();
+    let active_path = ui.get_account_path();
+    let rows = reg
+        .accounts
+        .iter()
+        .map(|a| {
+            let missing = accounts::is_missing(a);
+            let file_name = Path::new(&a.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Account {
+                id: a.id.clone().into(),
+                path: a.path.clone().into(),
+                name: a.name.clone().into(),
+                summary: format!("{} · {}", file_name, a.path),
+                missing,
+            }
+        })
+        .collect();
+    drop(reg);
+    let _ = active_path;
+    ui.set_accounts(model(rows));
+}
+
+fn play_video(ui: &ChatWindow, ctx: &Ctx, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let playlist = ctx.playlist.borrow().clone();
+    let index = playlist.iter().position(|u| u == url).unwrap_or(0);
+    let list = if playlist.is_empty() || !playlist.contains(&url.to_string()) {
+        vec![url.to_string()]
+    } else {
+        playlist
+    };
+    let idx = if list.len() == 1 { 0 } else { index };
+    player::open(ui, &ctx.player, list, idx);
+}
+
 fn report(ui: &ChatWindow, result: Result<()>) {
     if let Err(e) = result {
         ui.set_notice(format!("No se pudo completar la operación. {e}").into())
@@ -404,125 +733,227 @@ fn adjacent_json() -> Option<PathBuf> {
 
 fn main() -> Result<()> {
     let ui = ChatWindow::new()?;
-    let state = Rc::new(RefCell::new(Store::empty()?));
-    let accounts: Rc<RefCell<Vec<(PathBuf, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
-    let s = state.clone();
+    let ctx = Ctx {
+        state: Rc::new(RefCell::new(Store::empty()?)),
+        registry: Rc::new(RefCell::new(accounts::load_registry())),
+        player: player::new_player(),
+        messages_model: Rc::new(RefCell::new(None)),
+        pending_stickers: Rc::new(RefCell::new(HashMap::new())),
+        playlist: Rc::new(RefCell::new(Vec::new())),
+        tree: Rc::new(RefCell::new(TreeState {
+            root: serde_json::Value::Null,
+            expanded: HashSet::new(),
+            selected: String::new(),
+        })),
+        bg: Rc::new(RefCell::new(Background {
+            import_rx: None,
+            import_path: None,
+            sticker_rx: None,
+        })),
+    };
+    ui.set_dark(ctx.registry.borrow().dark);
+    ui.set_persist_accounts(true);
+
+    // Temporizador de fondo: progreso de importación y descarga de stickers.
+    let ctx_timer = ctx.clone();
+    let w_timer = ui.as_weak();
+    let mut bg_timer = slint::Timer::default();
+    bg_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(50),
+        move || {
+            if let Some(ui) = w_timer.upgrade() {
+                poll_background(&ui, &ctx_timer);
+            }
+        },
+    );
+
+    let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_filter_watch(move || {
         if let Some(ui) = w.upgrade() {
-            show_watches(&ui, &s.borrow())
+            let db = c.state.borrow();
+            show_watches(&ui, &db, &c);
         }
     });
+    let c = ctx.clone();
     let w = ui.as_weak();
-    let s = state.clone();
     ui.on_filter_records(move || {
         if let Some(ui) = w.upgrade() {
-            show_records(&ui, &s.borrow())
+            let db = c.state.borrow();
+            show_records(&ui, &db, &c);
         }
     });
+    let c = ctx.clone();
     let w = ui.as_weak();
-    let s = state.clone();
     ui.on_navigate(move |page| {
         if let Some(ui) = w.upgrade() {
-            ui.set_page(page);
+            ui.set_page(page.clone());
             ui.set_records_kind("".into());
             ui.set_records_query("".into());
             ui.set_records_from("".into());
             ui.set_records_to("".into());
             ui.set_records_ascending(false);
-            show_records(&ui, &s.borrow());
+            let db = c.state.borrow();
+            match page.as_str() {
+                "Estadísticas" => show_stats(&ui, &db),
+                "Explorador JSON" => show_tree(&ui, &c.tree),
+                _ => show_records(&ui, &db, &c),
+            }
         }
     });
-    let s = state.clone();
-    let acc = accounts.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_select_account(move |path| {
         if let Some(ui) = w.upgrade() {
-            report(&ui, load(&ui, &s, Path::new(path.as_str())));
-            refresh_accounts(&ui, &acc.borrow());
-            persist_accounts(&ui, &acc.borrow())
+            let p = PathBuf::from(path.as_str());
+            if p.exists() {
+                let found_id = c
+                    .registry
+                    .borrow()
+                    .accounts
+                    .iter()
+                    .find(|a| a.path == path.as_str())
+                    .map(|a| a.id.clone());
+                if let Some(id) = found_id {
+                    let mut reg = c.registry.borrow_mut();
+                    accounts::set_active(&mut reg, &id);
+                    let _ = accounts::save_registry(&reg);
+                }
+                start_import(&ui, &c, p);
+            } else {
+                ui.set_notice("El archivo de esta cuenta no se encontró. Usa «Reubicar».".into());
+            }
+            refresh_accounts(&ui, &c);
         }
     });
-    let s = state.clone();
-    let acc = accounts.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
-    ui.on_remove_account(move |path| {
+    ui.on_remove_account(move |id| {
         if let Some(ui) = w.upgrade() {
-            acc.borrow_mut()
-                .retain(|(p, _, _)| p.to_string_lossy() != path.as_str());
-            if ui.get_account_path() == path {
-                let next = acc.borrow().first().map(|(p, _, _)| p.clone());
-                if let Some(p) = next {
-                    report(&ui, load(&ui, &s, &p));
-                    ui.set_page("Mis cuentas".into())
-                } else {
-                    if let Ok(empty) = Store::empty() {
-                        *s.borrow_mut() = empty
+            let removed_path = {
+                let mut reg = c.registry.borrow_mut();
+                let path = reg
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == id.as_str())
+                    .map(|a| a.path.clone());
+                accounts::remove(&mut reg, id.as_str());
+                let _ = accounts::save_registry(&reg);
+                path
+            };
+            if let Some(path) = removed_path {
+                if ui.get_account_path() == path.as_str() {
+                    let next = c
+                        .registry
+                        .borrow()
+                        .accounts
+                        .iter()
+                        .find(|a| !accounts::is_missing(a))
+                        .map(|a| a.path.clone());
+                    if let Some(p) = next {
+                        start_import(&ui, &c, PathBuf::from(p));
+                    } else if let Ok(empty) = Store::empty() {
+                        *c.state.borrow_mut() = empty;
+                        ui.set_account_path("".into());
+                        ui.set_account("".into());
+                        ui.set_summary("".into());
+                        ui.set_contacts(model(Vec::new()));
+                        ui.set_messages(model(Vec::new()));
+                        ui.set_watches(model(Vec::new()));
                     }
-                    ui.set_account_path("".into());
-                    ui.set_account("".into());
-                    ui.set_summary("".into());
-                    ui.set_contacts(model(Vec::new()));
-                    ui.set_messages(model(Vec::new()));
-                    ui.set_watches(model(Vec::new()));
                 }
             }
-            refresh_accounts(&ui, &acc.borrow());
-            persist_accounts(&ui, &acc.borrow());
+            refresh_accounts(&ui, &c);
         }
     });
-    let s = state.clone();
-    let acc = accounts.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
-    let toggle_acc = accounts.clone();
-    let toggle_w = ui.as_weak();
-    ui.on_toggle_persistence(move |enabled| {
-        if let Some(ui) = toggle_w.upgrade() {
-            match save_registry(
-                &toggle_acc.borrow(),
-                ui.get_account_path().as_str(),
-                enabled,
-            ) {
-                Ok(()) => ui.set_persist_accounts(enabled),
-                Err(e) => report(&ui, Err(e)),
+    ui.on_rename_account(move |id, name| {
+        if let Some(_ui) = w.upgrade() {
+            let mut reg = c.registry.borrow_mut();
+            accounts::rename(&mut reg, id.as_str(), name.as_str());
+            let _ = accounts::save_registry(&reg);
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_relocate_account(move |id| {
+        if let Some(ui) = w.upgrade() {
+            let recovered = c
+                .registry
+                .borrow()
+                .accounts
+                .iter()
+                .find(|a| a.id == id.as_str())
+                .and_then(accounts::recover_path);
+            if let Some(p) = recovered {
+                let mut reg = c.registry.borrow_mut();
+                accounts::relocate(&mut reg, id.as_str(), &p);
+                let _ = accounts::save_registry(&reg);
+                drop(reg);
+                refresh_accounts(&ui, &c);
+                ui.set_notice("Ruta recuperada.".into());
+            } else if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Exportación de TikTok", &["json", "zip"])
+                .pick_file()
+            {
+                let mut reg = c.registry.borrow_mut();
+                accounts::relocate(&mut reg, id.as_str(), &p);
+                let _ = accounts::save_registry(&reg);
+                drop(reg);
+                refresh_accounts(&ui, &c);
+                ui.set_notice("Ruta actualizada.".into());
             }
         }
     });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_toggle_persistence(move |enabled| {
+        if let Some(ui) = w.upgrade() {
+            ui.set_persist_accounts(enabled);
+            if !enabled {
+                let mut reg = c.registry.borrow_mut();
+                reg.accounts.clear();
+                reg.active_id.clear();
+                let _ = accounts::save_registry(&reg);
+            }
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
     ui.on_browse(move || {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Exportación de TikTok", &["json"])
+            .add_filter("Exportación de TikTok", &["json", "zip"])
             .pick_file()
         {
             if let Some(ui) = w.upgrade() {
-                match load(&ui, &s, &path) {
-                    Ok(()) => {
-                        register_account(&ui, &s.borrow(), &acc, &path);
-                        persist_accounts(&ui, &acc.borrow());
-                    }
-                    Err(e) => report(&ui, Err(e)),
-                }
+                start_import(&ui, &c, path);
             }
         }
     });
-    let s = state.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_choose(move |name| {
         if let Some(ui) = w.upgrade() {
-            report(&ui, conversation(&ui, &s.borrow(), &name, None))
+            let db = c.state.borrow();
+            report(&ui, conversation(&ui, &db, &name, None, &c));
         }
     });
-    let s = state.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_search(move |q| {
         if let Some(ui) = w.upgrade() {
-            report(&ui, search(&ui, &s.borrow(), &q))
+            let db = c.state.borrow();
+            report(&ui, search(&ui, &db, &q, &c));
         }
     });
-    let s = state.clone();
+    let c = ctx.clone();
     let w = ui.as_weak();
     ui.on_jump(move |name, id| {
         if let Some(ui) = w.upgrade() {
-            report(&ui, conversation(&ui, &s.borrow(), &name, Some(id)))
+            let db = c.state.borrow();
+            report(&ui, conversation(&ui, &db, &name, Some(id), &c));
         }
     });
     let w = ui.as_weak();
@@ -533,43 +964,171 @@ fn main() -> Result<()> {
             }
         }
     });
-    let mut args = env::args_os().skip(1);
-    let path = args.next().map(PathBuf::from).or_else(adjacent_json);
-    if let Some(path) = path {
-        match load(&ui, &state, &path) {
-            Ok(()) => register_account(&ui, &state.borrow(), &accounts, &path),
-            Err(e) => report(&ui, Err(e)),
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_play_video(move |url| {
+        if let Some(ui) = w.upgrade() {
+            play_video(&ui, &c, url.as_str());
         }
-    }
-    if let Ok(registry) = registry_path() {
-        if let Ok(data) = std::fs::read(registry) {
-            if let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&data) {
-                ui.set_persist_accounts(true);
-                let previously_active = saved["active"].as_str().unwrap_or("").to_owned();
-                if let Some(paths) = saved["paths"].as_array() {
-                    for path in paths.iter().filter_map(|p| p.as_str()) {
-                        let path = Path::new(path);
-                        if let Ok(db) = Store::load(path) {
-                            register_account(&ui, &db, &accounts, path)
-                        }
-                    }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_export_records(move |format| {
+        if let Some(ui) = w.upgrade() {
+            let page = ui.get_page().to_string();
+            let db = c.state.borrow();
+            let ext = if format.as_str() == "json" { "json" } else { "csv" };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("visok_{page}.{ext}"))
+                .save_file()
+            {
+                let result = if ext == "json" {
+                    exporter::export_records_json(&db, &page, &path)
+                } else {
+                    exporter::export_records_csv(&db, &page, &path)
+                };
+                match result {
+                    Ok(()) => ui.set_notice("Exportación completada.".into()),
+                    Err(e) => ui.set_notice(format!("No se pudo exportar: {e}").into()),
                 }
-                let desired = accounts
-                    .borrow()
-                    .iter()
-                    .find(|(p, _, _)| p.to_string_lossy() == previously_active)
-                    .or_else(|| None)
-                    .map(|(p, _, _)| p.clone());
-                if let Some(path) = desired {
-                    report(&ui, load(&ui, &state, &path))
+            }
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_export_chat(move |format| {
+        if let Some(ui) = w.upgrade() {
+            let chat = ui.get_active_chat().to_string();
+            if chat.is_empty() {
+                return;
+            }
+            let db = c.state.borrow();
+            let ext = format.as_str();
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("conversacion.{ext}"))
+                .save_file()
+            {
+                match exporter::export_chat(&db, &chat, ext, &path) {
+                    Ok(()) => ui.set_notice("Conversación exportada.".into()),
+                    Err(e) => ui.set_notice(format!("No se pudo exportar: {e}").into()),
+                }
+            }
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_export_watches(move |format| {
+        if let Some(ui) = w.upgrade() {
+            let db = c.state.borrow();
+            let ext = if format.as_str() == "json" { "json" } else { "csv" };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("historial.{ext}"))
+                .save_file()
+            {
+                let result = if ext == "json" {
+                    exporter::export_watches_json(&db, &path)
+                } else {
+                    exporter::export_watches_csv(&db, &path)
+                };
+                match result {
+                    Ok(()) => ui.set_notice("Historial exportado.".into()),
+                    Err(e) => ui.set_notice(format!("No se pudo exportar: {e}").into()),
+                }
+            }
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_copy_text(move |text| {
+        if let Some(ui) = w.upgrade() {
+            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+                Ok(()) => ui.set_notice("Copiado al portapapeles.".into()),
+                Err(e) => ui.set_notice(format!("No se pudo copiar: {e}").into()),
+            }
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_tree_toggle(move |path| {
+        if let Some(ui) = w.upgrade() {
+            let mut tree = c.tree.borrow_mut();
+            if tree.expanded.contains(path.as_str()) {
+                tree.expanded.remove(path.as_str());
+            } else {
+                tree.expanded.insert(path.to_string());
+            }
+            drop(tree);
+            show_tree(&ui, &c.tree);
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_tree_select(move |path| {
+        if let Some(ui) = w.upgrade() {
+            c.tree.borrow_mut().selected = path.to_string();
+            show_tree(&ui, &c.tree);
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_toggle_theme(move || {
+        if let Some(ui) = w.upgrade() {
+            let dark = !ui.get_dark();
+            ui.set_dark(dark);
+            let mut reg = c.registry.borrow_mut();
+            reg.dark = dark;
+            let _ = accounts::save_registry(&reg);
+        }
+    });
+    let c = ctx.clone();
+    let w = ui.as_weak();
+    ui.on_toggle_chat_stats(move || {
+        if let Some(ui) = w.upgrade() {
+            let show = !ui.get_show_chat_stats();
+            ui.set_show_chat_stats(show);
+            if show {
+                let chat = ui.get_active_chat().to_string();
+                if !chat.is_empty() {
+                    let db = c.state.borrow();
+                    show_chat_stats(&ui, &db, &chat);
+                }
+            }
+        }
+    });
+
+    // Carga inicial: argumento, JSON junto al ejecutable o última cuenta.
+    let mut args = env::args_os().skip(1);
+    let initial = args.next().map(PathBuf::from).or_else(adjacent_json);
+    if let Some(path) = initial {
+        if path.exists() {
+            match Store::load(&path) {
+                Ok(store) => finish_import(&ui, &ctx, store, &path),
+                Err(e) => report(&ui, Err(e)),
+            }
+        }
+    } else {
+        let active = ctx
+            .registry
+            .borrow()
+            .accounts
+            .iter()
+            .find(|a| a.id == ctx.registry.borrow().active_id)
+            .map(|a| a.path.clone());
+        if let Some(path) = active {
+            let p = PathBuf::from(&path);
+            if p.exists() {
+                match Store::load(&p) {
+                    Ok(store) => load_store(&ui, &ctx, store, &p),
+                    Err(_) => {}
                 }
             }
         }
     }
+    refresh_accounts(&ui, &ctx);
     ui.show()?;
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--measure")) {
         let output = PathBuf::from(args.next().ok_or("Falta la ruta del informe")?);
         let w = ui.as_weak();
+        let state = ctx.state.clone();
         slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
             if let Some(ui) = w.upgrade() {
                 let result = measure::run(&ui, &state.borrow())

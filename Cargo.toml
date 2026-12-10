@@ -1,14 +1,28 @@
 [package]
-name = "visor-chat"
-version = "0.1.0"
+name = "visok"
+version = "1.0.0"
 edition = "2024"
+description = "Visok — explorador local de exportaciones de TikTok"
+license = "MIT"
+
+[[bin]]
+name = "Visok"
+path = "src/main.rs"
 
 [dependencies]
 slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-normalization = "0.1"
 rfd = { version = "0.15", default-features = false }
 open = "5"
 wry = "0.53"
 raw-window-handle = "0.6"
+zip = "2"
+ureq = "2"
+arboard = "3"
+
+[profile.release]
+lto = false
+codegen-units = 16
