@@ -234,18 +234,12 @@ fn show_watches(ui: &ChatWindow, db: &Store, ctx: &Ctx) {
 
 fn show_records(ui: &ChatWindow, db: &Store, ctx: &Ctx) {
     let page = ui.get_page();
-    let mut rows = if page.as_str() == "Videos compartidos" {
+    let rows: Vec<(String, String, String)> = if page.as_str() == "Videos compartidos" {
         db.shared_videos()
             .unwrap_or_default()
             .into_iter()
-            .map(|m| {
-                (
-                    m.date,
-                    format!("{} · {}", m.chat, m.sender),
-                    m.body,
-                )
-            })
-            .collect::<Vec<_>>()
+            .map(|m| (m.date, format!("{} · {}", m.chat, m.sender), m.body))
+            .collect()
     } else if page.as_str() == "Línea de tiempo" {
         let mut all: Vec<(String, String, String)> = db
             .sections
@@ -918,8 +912,9 @@ fn main() -> Result<()> {
     });
     let c = ctx.clone();
     let w = ui.as_weak();
-    ui.on_toggle_persistence(move |enabled| {
+    ui.on_toggle_persistence(move || {
         if let Some(ui) = w.upgrade() {
+            let enabled = !ui.get_persist_accounts();
             ui.set_persist_accounts(enabled);
             if !enabled {
                 let mut reg = c.registry.borrow_mut();

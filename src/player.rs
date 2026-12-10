@@ -1,5 +1,6 @@
 use crate::store;
 use crate::ui::ChatWindow;
+use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -103,7 +104,8 @@ pub fn open(ui: &ChatWindow, state: &PlayerState, playlist: Vec<String>, index: 
     let html = shell_html(&playlist, index);
     let state_clone = state.clone();
     let ui_weak = ui.as_weak();
-    let result = ui.window().with_winit_window(|winit_window| {
+    let slint_window = ui.window();
+    let result = slint_window.with_winit_window(|winit_window| {
         let handler_state = state_clone.clone();
         let handler_ui = ui_weak.clone();
         let size = winit_window.inner_size();
