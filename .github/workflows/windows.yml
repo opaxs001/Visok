@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, "arena/**", "feature/**"]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -60,3 +63,14 @@ jobs:
             dist/Visok.exe
             Visok.zip
           if-no-files-found: error
+
+      - name: Publicar release con el ejecutable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "build-${{ github.run_number }}"
+          gh release create $tag Visok.zip dist/Visok.exe `
+            --title "Visok $tag" `
+            --notes "Compilación automática de Visok para Windows 64 bits (commit ${{ github.sha }})." `
+            --repo ${{ github.repository }}
